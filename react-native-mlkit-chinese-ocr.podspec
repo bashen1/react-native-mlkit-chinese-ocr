@@ -11,11 +11,12 @@ Pod::Spec.new do |s|
   s.license      = package["license"]
   s.author       = package["author"]
 
-  s.platform      = :ios, "10.0"
+  s.platform      = :ios, "13.0"
   s.source        = { :git => "https://github.com/bashen1/react-native-mlkit-chinese-ocr.git", :tag => "master" }
 
   s.source_files = "ios/**/*.{h,m,mm}"
 
+  s.frameworks = "Vision"
+
   s.dependency "React"
-  s.dependency "GoogleMLKit/TextRecognitionChinese", "6.0.0"
 end

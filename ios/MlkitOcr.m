@@ -6,7 +6,7 @@
 #import <Photos/Photos.h>
 
 #import <CoreGraphics/CoreGraphics.h>
-#import <GoogleMLKit/MLKit.h>
+#import <Vision/Vision.h>
 
 @implementation MlkitOcr
 
@@ -42,36 +42,91 @@ NSDictionary * getBounding(CGRect frame) {
     };
 }
 
-NSMutableDictionary * prepareOutput(MLKText *result, UIImage *image, NSDictionary *param) {
+NSMutableArray * cornerPointsFromBounding(CGRect frame) {
+    NSMutableArray *result = [NSMutableArray array];
+
+    CGPoint topLeft = CGPointMake(CGRectGetMinX(frame), CGRectGetMinY(frame));
+    CGPoint topRight = CGPointMake(CGRectGetMaxX(frame), CGRectGetMinY(frame));
+    CGPoint bottomRight = CGPointMake(CGRectGetMaxX(frame), CGRectGetMaxY(frame));
+    CGPoint bottomLeft = CGPointMake(CGRectGetMinX(frame), CGRectGetMaxY(frame));
+
+    for (NSValue *point in @[
+             [NSValue valueWithCGPoint:topLeft],
+             [NSValue valueWithCGPoint:topRight],
+             [NSValue valueWithCGPoint:bottomRight],
+             [NSValue valueWithCGPoint:bottomLeft]]) {
+        NSMutableDictionary *resultPoint = [NSMutableDictionary dictionary];
+        [resultPoint setObject:[NSNumber numberWithFloat:point.CGPointValue.x] forKey:@"x"];
+        [resultPoint setObject:[NSNumber numberWithFloat:point.CGPointValue.y] forKey:@"y"];
+        [result addObject:resultPoint];
+    }
+
+    return result;
+}
+
+// Vision 的 boundingBox 是归一化坐标（原点在左下），需转换为与 MLKit 一致的
+// 左上角原点像素坐标系
+CGRect convertBoundingBox(CGRect boundingBox, CGSize imageSize) {
+    return CGRectMake(boundingBox.origin.x * imageSize.width,
+                      (1 - boundingBox.origin.y - boundingBox.size.height) * imageSize.height,
+                      boundingBox.size.width * imageSize.width,
+                      boundingBox.size.height * imageSize.height);
+}
+
+CGImagePropertyOrientation cgImageOrientationFromUIImageOrientation(UIImageOrientation orientation) {
+    switch (orientation) {
+        case UIImageOrientationUp:
+            return kCGImagePropertyOrientationUp;
+        case UIImageOrientationDown:
+            return kCGImagePropertyOrientationDown;
+        case UIImageOrientationLeft:
+            return kCGImagePropertyOrientationLeft;
+        case UIImageOrientationRight:
+            return kCGImagePropertyOrientationRight;
+        case UIImageOrientationUpMirrored:
+            return kCGImagePropertyOrientationUpMirrored;
+        case UIImageOrientationDownMirrored:
+            return kCGImagePropertyOrientationDownMirrored;
+        case UIImageOrientationLeftMirrored:
+            return kCGImagePropertyOrientationLeftMirrored;
+        case UIImageOrientationRightMirrored:
+            return kCGImagePropertyOrientationRightMirrored;
+        default:
+            return kCGImagePropertyOrientationUp;
+    }
+}
+
+NSMutableDictionary * prepareOutput(NSArray<VNRecognizedTextObservation *> *observations, UIImage *image, NSDictionary *param) {
     NSMutableArray *output = [NSMutableArray array];
+    CGSize imageSize = image.size;
 
-    for (MLKTextBlock *block in result.blocks) {
-        NSMutableArray *blockElements = [NSMutableArray array];
+    for (VNRecognizedTextObservation *observation in observations) {
+        VNRecognizedText *recognizedText = [[observation topCandidates:1] firstObject];
 
-        for (MLKTextLine *line in block.lines) {
-            NSMutableArray *lineElements = [NSMutableArray array];
-
-            for (MLKTextElement *element in line.elements) {
-                NSMutableDictionary *e = [NSMutableDictionary dictionary];
-                e[@"text"] = element.text;
-                e[@"cornerPoints"] = getCornerPoints(element.cornerPoints);
-                e[@"bounding"] = getBounding(element.frame);
-                [lineElements addObject:e];
-            }
-
-            NSMutableDictionary *l = [NSMutableDictionary dictionary];
-            l[@"text"] = line.text;
-            l[@"cornerPoints"] = getCornerPoints(line.cornerPoints);
-            l[@"elements"] = lineElements;
-            l[@"bounding"] = getBounding(line.frame);
-            [blockElements addObject:l];
+        if (recognizedText == nil || recognizedText.string.length == 0) {
+            continue;
         }
 
+        CGRect frame = convertBoundingBox(observation.boundingBox, imageSize);
+        NSArray *cornerPoints = cornerPointsFromBounding(frame);
+
+        // Vision 只有 observation（行）一级粒度，映射为 1 个 block / 1 个 line / 1 个 element
+        NSMutableDictionary *e = [NSMutableDictionary dictionary];
+        e[@"text"] = recognizedText.string;
+        e[@"cornerPoints"] = cornerPoints;
+        e[@"bounding"] = getBounding(frame);
+
+        NSMutableDictionary *l = [NSMutableDictionary dictionary];
+        l[@"text"] = recognizedText.string;
+        l[@"cornerPoints"] = cornerPoints;
+        l[@"elements"] = [NSMutableArray arrayWithObject:e];
+        l[@"bounding"] = getBounding(frame);
+
         NSMutableDictionary *b = [NSMutableDictionary dictionary];
-        b[@"text"] = block.text;
-        b[@"cornerPoints"] = getCornerPoints(block.cornerPoints);
-        b[@"bounding"] = getBounding(block.frame);
-        b[@"lines"] = blockElements;
+        b[@"text"] = recognizedText.string;
+        b[@"cornerPoints"] = cornerPoints;
+        b[@"bounding"] = getBounding(frame);
+        b[@"lines"] = [NSMutableArray arrayWithObject:l];
         [output addObject:b];
     }
 
@@ -111,23 +166,36 @@ NSMutableDictionary * prepareOutput(MLKText *result, UIImage *image, NSDictionar
         return;
     }
 
-    MLKChineseTextRecognizerOptions *chineseOptions = [[MLKChineseTextRecognizerOptions alloc] init];
-    MLKTextRecognizer *textRecognizer = [MLKTextRecognizer textRecognizerWithOptions:chineseOptions];
-
-    MLKVisionImage *handler = [[MLKVisionImage alloc] initWithImage:image];
-
-    [textRecognizer processImage:handler
-                      completion:^(MLKText *_Nullable result, NSError *_Nullable error) {
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         @try {
-            if (error != nil || result == nil) {
-                NSString *errorString = error ? error.localizedDescription : detectionNoResultsMessage;
+            VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:nil];
+            request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            request.recognitionLanguages = @[@"zh-Hans", @"en-US"];
+            request.usesLanguageCorrection = YES;
+
+            CGImageRef cgImage = image.CGImage;
+
+            if (cgImage == NULL) {
                 @throw [NSException exceptionWithName:@"failure"
-                                               reason:errorString
+                                               reason:detectionNoResultsMessage
                                              userInfo:nil];
-                return;
             }
 
-            NSMutableDictionary *output = prepareOutput(result, image, param);
+            VNImageRequestHandler *handler =
+                [[VNImageRequestHandler alloc] initWithCGImage:cgImage
+                                                   orientation:cgImageOrientationFromUIImageOrientation(image.imageOrientation)
+                                                       options:@{}];
+
+            NSError *error = nil;
+            [handler performRequests:@[request] error:&error];
+
+            if (error != nil) {
+                @throw [NSException exceptionWithName:@"failure"
+                                               reason:error.localizedDescription
+                                             userInfo:nil];
+            }
+
+            NSMutableDictionary *output = prepareOutput(request.results, image, param);
             dispatch_async(dispatch_get_main_queue(), ^{
                                resolve(output);
                            });
@@ -140,7 +208,7 @@ NSMutableDictionary * prepareOutput(MLKText *result, UIImage *image, NSDictionar
                                resolve(pData);
                            });
         }
-    }];
+    });
 }
 
 - (void)handlePHAssets:(NSString *)imagePath funParam:(NSDictionary *)param resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject {
